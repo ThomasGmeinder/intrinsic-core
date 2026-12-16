@@ -61,6 +61,14 @@ Intrinsic Core uses [Kubernetes](../glossary/general_terms.md#kubernetes-k8s) to
    ~/intrinsic-core/intrinsic_runtime/setup_k3s.sh
    ```
 
+   The script runs as your user. It asks for root once, to run `setup_k3s_root.sh`, which holds every step that needs root: the kernel's inotify limits, the `containerd` group, k3s itself, and the command line tools in `/usr/local/bin`. When that part is already in place, the script does not ask for root at all.
+
+   If you may not use `sudo` on this PC, ask an administrator to run the following once. Then log out and back in, so that your shell has the `containerd` group, and run `setup_k3s.sh` again:
+
+   ```bash
+   sudo ~/intrinsic-core/intrinsic_runtime/setup_k3s_root.sh --user <your user name>
+   ```
+
 5. Make sure that your shell has the access it needs:
 
    ```bash

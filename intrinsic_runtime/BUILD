@@ -15,6 +15,18 @@
 # gazelle:prefix intrinsic_runtime
 
 load("@rules_pkg//:pkg.bzl", "pkg_tar")
+load("//bazel:sh_macros.bzl", "sh_test")
+
+# Checks how the k3s setup is divided into a user part and a root part. It
+# changes nothing on the machine and must run as a normal user.
+sh_test(
+    name = "setup_k3s_test",
+    srcs = ["setup_k3s_test.sh"],
+    data = [
+        "setup_k3s.sh",
+        "setup_k3s_root.sh",
+    ],
+)
 
 # Releaseable tarball for intrinsic_base and its dependencies.
 pkg_tar(

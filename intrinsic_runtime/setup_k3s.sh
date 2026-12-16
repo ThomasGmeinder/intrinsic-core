@@ -15,6 +15,9 @@
 # limitations under the License.
 
 # Script to set up a k3s cluster on Ubuntu for the IOC project.
+#
+# Runs as a normal user. Everything that needs root is in setup_k3s_root.sh,
+# which this script runs once through sudo when something is missing there.
 set -euo pipefail
 
 # Global variables
@@ -127,25 +130,65 @@ spec:
 EOF
 }
 
-function configure_kubeconfig() {
+# Makes sure that the part of the setup that needs root is in place, and puts
+# a copy of the cluster's kubeconfig into the given file.
+function ensure_system_setup() {
+    local kubeconfig_copy="$1"
     local k3s_yaml="/etc/rancher/k3s/k3s.yaml"
+    local root_setup
+    root_setup="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/setup_k3s_root.sh"
+    # The user who gets access to the cluster, also when this script itself
+    # was started through sudo.
+    local user="${SUDO_USER:-$(id -un)}"
+
+    if bash "${root_setup}" --check --user "${user}"; then
+        # Nothing needs root. k3s.yaml is readable for the containerd group,
+        # which a shell only has after the login that follows the user's
+        # addition to the group.
+        if [[ ! -r "${k3s_yaml}" ]]; then
+            echo "Error: This shell cannot read ${k3s_yaml}, as it does not have the containerd group yet." >&2
+            echo "       Log out and back in (or run 'newgrp containerd'), then rerun this script." >&2
+            exit 1
+        fi
+        cp "${k3s_yaml}" "${kubeconfig_copy}"
+        chmod 600 "${kubeconfig_copy}"
+        return
+    fi
+
+    # The root part prints k3s.yaml on its standard output when it is done, so
+    # the current shell (which does not have the containerd group active yet
+    # if it was just added) gets its copy from the same sudo call.
+    echo "Running the system part of the setup as root..."
+    # The copy is meant to be written by this user, not by root.
+    # shellcheck disable=SC2024
+    if ! sudo "${root_setup}" --user "${user}" --print-kubeconfig > "${kubeconfig_copy}"; then
+        echo "" >&2
+        echo "Error: The system part of the setup did not complete. It needs root once." >&2
+        echo "       If you may not use sudo for it, ask an administrator to run" >&2
+        echo "           sudo ${root_setup} --user ${user}" >&2
+        echo "       then log out and back in, and rerun this script, which needs no root after that." >&2
+        exit 1
+    fi
+    if [[ ! -s "${kubeconfig_copy}" ]]; then
+        echo "Error: The system part of the setup did not hand over ${k3s_yaml}." >&2
+        exit 1
+    fi
+    chmod 600 "${kubeconfig_copy}"
+}
+
+function configure_kubeconfig() {
+    local tmp_k3s_yaml="$1"
     local kube_dir="${HOME}/.kube"
     local kube_config="${kube_dir}/config"
-    local tmp_k3s_yaml="${WORK_DIR}/k3s.yaml"
 
-    sudo sed -i \
+    # Rename in the copy: the file in /etc belongs to root and stays as k3s
+    # wrote it.
+    sed -i \
         -e 's/name: default/name: k3s/g' \
         -e 's/cluster: default/cluster: k3s/g' \
         -e 's/user: default/user: k3s/g' \
         -e 's/current-context: default/current-context: k3s/g' \
-        "${k3s_yaml}"
-
-    sudo chgrp containerd "${k3s_yaml}"
-    sudo chmod 640 "${k3s_yaml}"
-
-    # Copy via sudo so the current shell (which does not have the containerd
-    # group active yet if it was just added) can read k3s.yaml.
-    sudo install -m 600 -o "$(id -u)" -g "$(id -g)" "${k3s_yaml}" "${tmp_k3s_yaml}"
+        "${tmp_k3s_yaml}"
 
     mkdir -p "${kube_dir}"
 
@@ -167,80 +210,7 @@ function configure_kubeconfig() {
     export KUBECONFIG="${kube_config}"
 }
 
-function configure_containerd() {
-    local containerd_dropin_dir="/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d"
-    local containerd_config="${containerd_dropin_dir}/00-containerd-sock.toml"
-
-    if ! getent group containerd >/dev/null; then
-        sudo groupadd containerd
-    fi
-
-    local target_user="${SUDO_USER:-${USER}}"
-    if [[ -n "${target_user}" && "${target_user}" != "root" ]]; then
-        sudo usermod -aG containerd "${target_user}"
-    fi
-
-    local containerd_gid
-    containerd_gid=$(getent group containerd | cut -d: -f3)
-
-    sudo mkdir -p "${containerd_dropin_dir}"
-    sudo tee "${containerd_config}" > /dev/null << EOF
-[grpc]
-  address = "/run/k3s/containerd/containerd.sock"
-  uid = 0
-  gid = ${containerd_gid}
-EOF
-
-    # If we're re-running, change the group as k3s won't do it until reboot.
-    if [[ -S /run/k3s/containerd/containerd.sock ]]; then
-        sudo chgrp containerd /run/k3s/containerd/containerd.sock
-    fi
-}
-
-function configure_sysctl() {
-    local sysctl_config="/etc/sysctl.d/90-inotify.conf"
-
-    sudo mkdir -p /etc/sysctl.d
-    sudo tee "${sysctl_config}" > /dev/null << 'EOF'
-fs.inotify.max_user_watches = 524288
-fs.inotify.max_user_instances = 1024
-EOF
-
-    run_silent sudo sysctl -p "${sysctl_config}"
-}
-
-# Prints a node name to use instead of the hostname, if the hostname can't be
-# used as is.
-function get_node_name_override() {
-    # k3s uses the hostname as the node name, and the kubelet copies it into
-    # the kubernetes.io/hostname label, which is limited to 63 characters. If
-    # the hostname is longer (eg <instance>.<zone>.c.<project>.internal on
-    # GCE), the node can't register and k3s crash-loops.
-    local host_name
-    host_name=$(hostname)
-    if (( ${#host_name} <= 63 )); then
-        # Avoid overriding the node name unless necessary, as renaming the node
-        # of an existing cluster would orphan the old node and its local
-        # volumes.
-        return
-    fi
-
-    # Linux limits hostnames to 64 characters, so the first label is short
-    # enough unless the hostname has no dots.
-    local short_name="${host_name%%.*}"
-    if (( ${#short_name} > 63 )); then
-        echo "Error: Hostname '${host_name}' is longer than the 63 characters supported by Kubernetes." >&2
-        echo "       Set a shorter hostname with 'sudo hostnamectl set-hostname <name>' and rerun this script." >&2
-        return 1
-    fi
-    echo "${short_name}"
-}
-
 function run_silent() {
-    if [[ "${EUID}" -ne 0 ]]; then
-        sudo -v
-    fi
-
     local log_file
     log_file=$(mktemp "${WORK_DIR}/cmd_XXXXXX.log")
 
@@ -273,14 +243,6 @@ function check_nvidia_support() {
 }
 
 function main() {
-    local K3S_VERSION="v1.36.2+k3s1"
-    local K3S_INSTALL_SHA256="46177d4c99440b4c0311b67233823a8e8a2fc09693f6c89af1a7161e152fbfad"
-    local HELM_VERSION="v4.2.3"
-    local HELM_INSTALL_SHA256="b68c5f694cff19f14ee8a5784ffd3de27fa7034ec8f973d703fc6fb85496ced7"
-    local K9S_VERSION="v0.51.0"
-    local K9S_SHA256="c3752ad51a5a4015a113819c4eeb6e55a4d0e4b8e652494797532f6fc8161dd7"
-    local ISTIO_VERSION="1.29.6"
-    local ISTIO_SHA256="d260852df36a987d278a0c530a9438e9c410b436e20204c13fcb0042dbc253a9"
     local CHART_ASSIGNMENT_CONTROLLER_VERSION="0.1.0-cf378be"
     local PROMETHEUS_OPERATOR_CRDS_VERSION="30.0.1"
 
@@ -289,45 +251,13 @@ function main() {
 
     local ISTIO_CONFIG_FILE="${WORK_DIR}/istio_config.yaml"
     local GATEWAY_CONFIG_FILE="${WORK_DIR}/gateway_config.yaml"
+    local K3S_YAML_COPY="${WORK_DIR}/k3s.yaml"
 
-    configure_sysctl
-    configure_containerd
+    ensure_system_setup "${K3S_YAML_COPY}"
 
-    local k3s_args=("--disable=traefik" "--write-kubeconfig-mode=0640" "--write-kubeconfig-group=containerd")
-    local node_name
-    node_name=$(get_node_name_override)
-    if [[ -n "${node_name}" ]]; then
-        k3s_args+=("--node-name=${node_name}")
-    fi
+    configure_kubeconfig "${K3S_YAML_COPY}"
 
-    echo "Installing K3s version ${K3S_VERSION}..."
-    local k3s_install="${WORK_DIR}/install_k3s.sh"
-    curl -fsSL "https://raw.githubusercontent.com/k3s-io/k3s/${K3S_VERSION}/install.sh" -o "${k3s_install}"
-    echo "${K3S_INSTALL_SHA256}  ${k3s_install}" | sha256sum -c --quiet
-    chmod +x "${k3s_install}"
-    run_silent env INSTALL_K3S_VERSION="${K3S_VERSION}" "${k3s_install}" "${k3s_args[@]}"
-
-    configure_kubeconfig
-
-    echo "Installing Helm version ${HELM_VERSION}..."
-    local helm_install="${WORK_DIR}/get_helm.sh"
-    curl -fsSL "https://raw.githubusercontent.com/helm/helm/${HELM_VERSION}/scripts/get-helm-4" -o "${helm_install}"
-    echo "${HELM_INSTALL_SHA256}  ${helm_install}" | sha256sum -c --quiet
-    chmod +x "${helm_install}"
-    run_silent "${helm_install}" -v "${HELM_VERSION}"
-
-    echo "Installing k9s version ${K9S_VERSION}..."
-    local k9s_tarball="${WORK_DIR}/k9s_Linux_amd64.tar.gz"
-    curl -fsSL "https://github.com/derailed/k9s/releases/download/${K9S_VERSION}/k9s_Linux_amd64.tar.gz" -o "${k9s_tarball}"
-    echo "${K9S_SHA256}  ${k9s_tarball}" | sha256sum -c --quiet
-    run_silent sudo tar -C /usr/local/bin -zxf "${k9s_tarball}" k9s
-
-    echo "Installing Istio CLI version ${ISTIO_VERSION}..."
-    local istio_tarball="${WORK_DIR}/istioctl-${ISTIO_VERSION}-linux-amd64.tar.gz"
-    curl -fsSL "https://storage.googleapis.com/istio-release/releases/${ISTIO_VERSION}/istioctl-${ISTIO_VERSION}-linux-amd64.tar.gz" -o "${istio_tarball}"
-    echo "${ISTIO_SHA256}  ${istio_tarball}" | sha256sum -c --quiet
-    run_silent sudo tar -C /usr/local/bin -zxf "${istio_tarball}" istioctl
-
+    echo "Installing Istio..."
     write_istio_config "${ISTIO_CONFIG_FILE}"
     run_silent /usr/local/bin/istioctl install -f "${ISTIO_CONFIG_FILE}" --skip-confirmation
 
@@ -354,4 +284,7 @@ function main() {
     check_nvidia_support
 }
 
-main "$@"
+# Not run when a test sources this file to call single functions.
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi
